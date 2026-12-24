@@ -3,11 +3,12 @@
 // Put your import lines in the region "imports"; the names of the libraries are used as they are (no renaming).
 
 // ==== BEGIN imports ====
+import { dropClientLots, keepStoredLots } from './shared/ownedLots.js';
 // ==== END imports ====
 
 // ==== BEGIN r04 (kept-copy-on-cancel) ====
     const rec = { ...e };
-    ['allocatedFromStockOrderId', 'allocatedFromStockItemId', 'allocatedFromStockCompId', ALLOC_MARK_F, 'inventoryItemId', 'viaWarehouse', 'consumedQty', 'releasedToStockQty', 'allocatedQty', 'poReleasedQty', 'reservedQty', 'cancellationReason', 'revertedPoNumber', 'revertReason', 'keptOnPoRevert'].forEach(f => { delete rec[f]; });
+    ['allocatedFromStockOrderId', 'allocatedFromStockItemId', 'allocatedFromStockCompId', ALLOC_MARK_F, 'inventoryItemId', 'viaWarehouse', 'consumedQty', 'releasedToStockQty', 'allocatedQty', 'poReleasedQty', 'reservedQty', 'cancellationReason', 'revertedPoNumber', 'revertReason', 'keptOnPoRevert', 'takenSupplierLots'].forEach(f => { delete rec[f]; });
 // ==== END r04 ====
 
 // ==== BEGIN r08 (order-update) ====
@@ -23,6 +24,8 @@
                     ...((!Array.isArray(it.logs) && oldIt && oldIt.id === it.id && Array.isArray(oldIt.logs)) ? { logs: oldIt.logs } : {})
                 };
             });
+            // supplier lot records are server-owned: the stored ones go back before the processing, which may write new ones
+            keepStoredLots(oldItem.items, updated.items);
         }
         // R34 round 10 (validator 9, defect 3): the lines of a call-off of a CLOSED blanket contract are the called-off value the close
         // settled (paid - called-off gross went to the customer general wallet; the call-off is a realized sale): their quantities,
@@ -109,6 +112,7 @@ app.post('/api/v1/orders/:id/items', (req, res) => {
     // v1.0001338 (ERP-1338-MINOR (e)): the new line may not carry a copy of an own-stock part already on the order (same id)
     { const os = ownStockDupPartRefusal(order, [...(order.items || []), newItem], order.internalOrderNumber || order.id); if (os) return res.status(400).json(os); }
 
+    keepStoredLots([], [newItem]); // supplier lot records are server-owned: a new line gets none from the client
     exemptFlagsKeepStored([], [newItem]); // Round 1324 (ERP-IDLESS-PO-PART): a new line's parts get no client exemption field
     const poDroppedA = poFieldsKeepStored([], [newItem]); // Round 1325 round 3 (validator 2 must-fix, money): nor a client PO number / PO group (a copy with FAKE-H1)
     const rcvOutA = []; newPartsServerFields([], [newItem], { out: rcvOutA }); // Round 1326 (ERP-PART-RECEIVED-CLIENT (1)): nor a client received quantity / status
@@ -184,6 +188,9 @@ app.put('/api/v1/orders/:id/items/:itemId', (req, res) => {
     // splitFromExtensionPo); the parts sent keep theirs as stored, a new part gets none
     let poDroppedL = 0; const rcvOutL = []; // Round 1326 (ERP-PART-RECEIVED-CLIENT (3)): counts for the order log line
     if (req.body && typeof req.body === 'object') {
+        // supplier lot records are server-owned: the line keeps its stored ones (the merge below), the sent parts get theirs back
+        dropClientLots(req.body);
+        if (Array.isArray(req.body.components)) keepStoredLots([oldItem], [{ id: oldItem.id, components: req.body.components }]);
         if (Array.isArray(req.body.components)) exemptFlagsKeepStored([oldItem], [{ id: oldItem.id, components: req.body.components }]);
         if (Array.isArray(req.body.components)) poDroppedL = poFieldsKeepStored([oldItem], [{ id: oldItem.id, components: req.body.components }]); // Round 1325 round 3 (money)
         if (Array.isArray(req.body.components)) newPartsServerFields([oldItem], [{ id: oldItem.id, components: req.body.components }], { out: rcvOutL }); // Round 1326 (ERP-PART-RECEIVED-CLIENT (1))
@@ -300,6 +307,7 @@ app.delete('/api/v1/orders/:id/items/:itemId', (req, res) => {
                 // ERP-COMPKEEP gaps (G2): an added component always gets the server's own new id; an id in the request is not
                 // used (no screen sends one), so it can never take an id the line already holds.
                 newComp.id = acNewId;
+                dropClientLots(newComp); // supplier lot records are server-owned
                 // ERP-C8-NOTES N4: a new part taken from own stock (source STOCK / CONSUMED) is never stored in a PO / receipt status
                 // (ORDERED etc.): the same refusal as update-component, the line edit and the order save (400, nothing changed).
                 { const acSp = stockPartPoStatusRefusal({}, newComp); if (acSp) { const e = new Error(acSp.error); e.errorAr = acSp.errorAr; throw e; } }
@@ -356,6 +364,8 @@ app.delete('/api/v1/orders/:id/items/:itemId', (req, res) => {
                 if (ucItemIdx === -1) throw new Error("Item not found");
                 const ucComp = order.items[ucItemIdx].components?.find(c => compHasId(c) && c.id === payload.compId); // ERP-COMPKEEP
                 if (!ucComp) throw new Error("Component not found");
+                dropClientLots(payload.updates); // supplier lot records are server-owned: the part keeps its stored ones
+                if (payload.updates) delete payload.updates.__proto__; // an own key of this name would set the part's prototype in Object.assign
                 // Round 1324 (ERP-IDLESS-PO-PART): the exemption fields are server-owned; an update keeps the part's stored values
                 if (payload.updates && typeof payload.updates === 'object') EXEMPT_FLAG_FIELDS.forEach(f => { delete payload.updates[f]; });
                 // Round 1325 round 3 (validator 2 must-fix, money): a stored part without a PO number gets none (nor a PO group) from the client;
@@ -416,7 +426,7 @@ app.delete('/api/v1/orders/:id/items/:itemId', (req, res) => {
 
 // ==== BEGIN r17 (kept-copy-on-revert) ====
                     const keptRec = { ...comp };
-                    ['inventoryItemId', 'viaWarehouse', 'consumedQty', 'releasedToStockQty', 'allocatedQty', 'poReleasedQty', 'reservedQty', 'cancellationReason', 'revertedPoNumber', 'revertReason'].forEach(f => { delete keptRec[f]; });
+                    ['inventoryItemId', 'viaWarehouse', 'consumedQty', 'releasedToStockQty', 'allocatedQty', 'poReleasedQty', 'reservedQty', 'cancellationReason', 'revertedPoNumber', 'revertReason', 'takenSupplierLots'].forEach(f => { delete keptRec[f]; });
                     Object.assign(keptRec, {
                         id: `${comp.id}__kept_rv${nKept}`,
                         quantity: rvDelivered, receivedQty: rvDelivered, status: 'IN_STOCK', statusUpdatedAt: nowKept,
